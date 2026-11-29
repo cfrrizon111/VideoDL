@@ -1,16 +1,23 @@
 package com.example.vdl
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.ClipboardManager
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.provider.Settings
+import android.text.format.DateUtils
+import android.text.format.Formatter
+import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
@@ -24,10 +31,15 @@ class MainActivity : AppCompatActivity() {
         private val URL_REGEX = Regex("https?://\\S+")
     }
 
+    private data class HistoryItem(val uri: Uri, val mime: String, val label: String)
+
     private lateinit var urlInput: EditText
     private lateinit var modeSpinner: Spinner
     private lateinit var progress: ProgressBar
     private lateinit var status: TextView
+    private lateinit var historyList: ListView
+    private lateinit var emptyHistory: TextView
+    private val history = mutableListOf<HistoryItem>()
 
     private val modes = listOf(
         "Video – best quality (MP4)" to DownloadService.MODE_VIDEO,
@@ -45,6 +57,8 @@ class MainActivity : AppCompatActivity() {
         modeSpinner = findViewById(R.id.modeSpinner)
         progress = findViewById(R.id.progress)
         status = findViewById(R.id.status)
+        historyList = findViewById(R.id.historyList)
+        emptyHistory = findViewById(R.id.emptyHistory)
 
         modeSpinner.adapter = ArrayAdapter(
             this, android.R.layout.simple_spinner_dropdown_item, modes.map { it.first }
@@ -53,7 +67,22 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.downloadBtn).setOnClickListener {
             startDownload(urlInput.text.toString())
         }
+        findViewById<Button>(R.id.cancelBtn).setOnClickListener {
+            val msg = if (DownloadService.cancelAll()) "Cancelling…" else "Nothing is downloading"
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
         findViewById<Button>(R.id.overlayBtn).setOnClickListener { toggleOverlay() }
+        findViewById<Button>(R.id.instagramBtn).setOnClickListener {
+            if (InstagramAuth.isLoggedIn(this)) {
+                InstagramAuth.logout(this)
+                Toast.makeText(this, "Logged out of Instagram", Toast.LENGTH_SHORT).show()
+                updateInstagramButton()
+            } else {
+                startActivity(Intent(this, InstagramLoginActivity::class.java))
+            }
+        }
+
+        historyList.setOnItemClickListener { _, _, pos, _ -> openItem(history[pos]) }
 
         if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
@@ -73,20 +102,73 @@ class MainActivity : AppCompatActivity() {
         DownloadService.onStatus = { msg, pct ->
             runOnUiThread {
                 status.text = msg
-                if (pct >= 0) {
-                    progress.isIndeterminate = false
-                    progress.progress = pct
-                } else {
-                    progress.isIndeterminate = false
-                    progress.progress = 0
-                }
+                progress.isIndeterminate = false
+                progress.progress = if (pct >= 0) pct else 0
             }
         }
+        DownloadService.onFinished = { runOnUiThread { loadHistory() } }
+        loadHistory()
+        updateInstagramButton()
+    }
+
+    private fun updateInstagramButton() {
+        findViewById<Button>(R.id.instagramBtn).text =
+            if (InstagramAuth.isLoggedIn(this)) "Instagram: connected ✓ (tap to log out)"
+            else "Instagram login (for stories & photos)"
     }
 
     override fun onStop() {
         DownloadService.onStatus = null
+        DownloadService.onFinished = null
         super.onStop()
+    }
+
+    /** Lists the files this app saved in Downloads/VideoDL, newest first. */
+    private fun loadHistory() {
+        history.clear()
+        val projection = arrayOf(
+            MediaStore.Downloads._ID,
+            MediaStore.Downloads.DISPLAY_NAME,
+            MediaStore.Downloads.MIME_TYPE,
+            MediaStore.Downloads.SIZE,
+            MediaStore.Downloads.DATE_ADDED
+        )
+        try {
+            contentResolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                projection,
+                "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?",
+                arrayOf("%VideoDL%"),
+                "${MediaStore.Downloads.DATE_ADDED} DESC"
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getLong(0)
+                    val name = c.getString(1) ?: "file"
+                    val mime = c.getString(2) ?: "*/*"
+                    val size = Formatter.formatShortFileSize(this, c.getLong(3))
+                    val ago = DateUtils.getRelativeTimeSpanString(c.getLong(4) * 1000)
+                    val uri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                    history.add(HistoryItem(uri, mime, "$name\n$size · $ago"))
+                }
+            }
+        } catch (e: Exception) {
+            // ignore: list just stays empty
+        }
+        historyList.adapter = ArrayAdapter(
+            this, android.R.layout.simple_list_item_1, history.map { it.label }
+        )
+        emptyHistory.visibility = if (history.isEmpty()) View.VISIBLE else View.GONE
+    }
+
+    private fun openItem(item: HistoryItem) {
+        val i = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(item.uri, item.mime)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(i)
+        } catch (e: ActivityNotFoundException) {
+            Toast.makeText(this, "No app found to open this file", Toast.LENGTH_SHORT).show()
+        }
     }
 
     // The clipboard can only be read once our window has focus (Android 10+ rule).
@@ -102,7 +184,6 @@ class MainActivity : AppCompatActivity() {
             } else {
                 urlInput.setText(url)
                 startDownload(url)
-                // go back to the app the user was in
                 moveTaskToBack(true)
             }
         }

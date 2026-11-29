@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- White download arrow, kept inside the 66dp adaptive-icon safe zone -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48,30h12v26h10l-16,18l-16,-18h10z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M36,78h36v6h-36z" />
+</vector>

@@ -34,6 +34,25 @@ class DownloadService : Service() {
         /** UI listener: (message, percent or -1). Called from a background thread. */
         @Volatile
         var onStatus: ((String, Int) -> Unit)? = null
+
+        /** Called when a file has been saved, so the history list can refresh. */
+        @Volatile
+        var onFinished: (() -> Unit)? = null
+
+        private val activeJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        private val cancelledJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+        fun isBusy() = activeJobs.isNotEmpty()
+
+        /** Stops every running download. Returns true if something was cancelled. */
+        fun cancelAll(): Boolean {
+            val jobs = activeJobs.toList()
+            for (id in jobs) {
+                cancelledJobs.add(id)
+                if (id.startsWith("job-")) YoutubeDL.getInstance().destroyProcessById(id)
+            }
+            return jobs.isNotEmpty()
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -69,11 +88,25 @@ class DownloadService : Service() {
     }
 
     private fun download(url: String, mode: String) {
-        report("Preparing downloader (first run takes a moment)…", -1)
-        App.ensureInit(this)
-
         val tmp = File(cacheDir, "dl_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
+            // Instagram: photos, carousels, stories and highlights need the logged-in session.
+            if (InstagramAuth.isInstagramUrl(url) && mode != MODE_AUDIO) {
+                val cookie = InstagramAuth.cookie(this)
+                if (cookie != null) {
+                    downloadInstagram(url, cookie, tmp)
+                    return
+                }
+                if (url.contains("/stories/") || url.contains("/p/")) {
+                    report("Log in first: open VideoDL and tap “Instagram login”.", -1)
+                    return
+                }
+                // Not logged in: reels may still work through yt-dlp below.
+            }
+
+            report("Preparing downloader (first run takes a moment)…", -1)
+            App.ensureInit(this)
+
             val req = YoutubeDLRequest(url)
             req.addOption("--no-playlist")
             req.addOption("-o", "${tmp.absolutePath}/%(title).80s.%(ext)s")
@@ -96,23 +129,65 @@ class DownloadService : Service() {
             }
 
             report("Downloading…", 0)
-            YoutubeDL.getInstance().execute(req, "job-${tmp.name}") { progress, _, _ ->
-                val p = progress.toInt().coerceIn(0, 100)
-                report("Downloading… $p%", p)
+            val jobId = "job-${tmp.name}"
+            activeJobs.add(jobId)
+            try {
+                YoutubeDL.getInstance().execute(req, jobId) { progress, _, _ ->
+                    val p = progress.toInt().coerceIn(0, 100)
+                    report("Downloading… $p%", p)
+                }
+            } catch (e: Exception) {
+                if (cancelledJobs.remove(jobId)) {
+                    report("Cancelled", -1)
+                    return
+                }
+                throw e
+            } finally {
+                activeJobs.remove(jobId)
             }
 
-            report("Saving to Downloads…", 100)
-            val media = setOf("mp4", "mkv", "webm", "mp3", "m4a", "opus")
-            val files = tmp.listFiles()?.filter { it.extension.lowercase() in media }.orEmpty()
-            if (files.isEmpty()) {
-                report("Nothing was downloaded (site may be unsupported or DRM-protected).", -1)
-                return
-            }
-            files.forEach { saveToDownloads(it) }
-            report("Done ✓ Saved to Downloads/VideoDL: ${files.first().name}", 100)
+            saveAll(tmp)
         } finally {
             tmp.deleteRecursively()
         }
+    }
+
+    private fun downloadInstagram(url: String, cookie: String, tmp: File) {
+        report("Reading Instagram link…", -1)
+        val jobId = "ig-${tmp.name}"
+        activeJobs.add(jobId)
+        try {
+            InstagramDownloader(cookie, { cancelledJobs.contains(jobId) }, this::report)
+                .download(url, tmp)
+        } catch (e: Exception) {
+            if (cancelledJobs.remove(jobId)) {
+                report("Cancelled", -1)
+                return
+            }
+            throw e
+        } finally {
+            activeJobs.remove(jobId)
+        }
+        if (cancelledJobs.remove(jobId)) {
+            report("Cancelled", -1)
+            return
+        }
+        saveAll(tmp)
+    }
+
+    private fun saveAll(tmp: File) {
+        report("Saving to Downloads…", 100)
+        val media = setOf("mp4", "mkv", "webm", "mp3", "m4a", "opus", "jpg", "jpeg", "png", "webp", "heic")
+        val files = tmp.listFiles()?.filter { it.extension.lowercase() in media }
+            ?.sortedBy { it.name }.orEmpty()
+        if (files.isEmpty()) {
+            report("Nothing was downloaded (site may be unsupported or DRM-protected).", -1)
+            return
+        }
+        files.forEach { saveToDownloads(it) }
+        val what = if (files.size == 1) files.first().name else "${files.size} files"
+        report("Done ✓ Saved to Downloads/VideoDL: $what", 100)
+        onFinished?.invoke()
     }
 
     private fun saveToDownloads(file: File) {
@@ -122,6 +197,10 @@ class DownloadService : Service() {
             "webm" -> "video/webm"
             "mp3" -> "audio/mpeg"
             "m4a" -> "audio/mp4"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "heic" -> "image/heic"
             else -> "application/octet-stream"
         }
         val values = ContentValues().apply {
