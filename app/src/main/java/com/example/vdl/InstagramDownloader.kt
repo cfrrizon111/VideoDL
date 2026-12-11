@@ -1,146 +1,163 @@
 package com.example.vdl
 
-import org.json.JSONArray
+import com.example.vdl.Ig.objects
+import com.example.vdl.Ig.str
 import org.json.JSONObject
-import java.io.File
-import java.io.IOException
 import java.math.BigInteger
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
+/** What to save from a profile. [limit] caps the number of posts (Int.MAX_VALUE = all). */
+data class ProfileOptions(
+    val posts: Boolean,
+    val stories: Boolean,
+    val highlights: Boolean,
+    val picture: Boolean,
+    val limit: Int
+)
+
 /**
- * Downloads every photo and video in an Instagram post, carousel, reel, story or highlight,
- * using the logged-in session. Uses Instagram's web API, which can change without notice.
+ * Uses the logged-in Instagram session (web API) for stories, highlights, private posts
+ * you follow, and whole profiles. The API can change without notice.
  */
 class InstagramDownloader(
     private val cookie: String,
-    private val isCancelled: () -> Boolean,
-    private val progress: (String, Int) -> Unit
+    private val isCancelled: () -> Boolean
 ) {
-
-    class InstagramException(msg: String) : IOException(msg)
-
-    private data class Media(val url: String, val ext: String)
-
     private val csrf = Regex("csrftoken=([^;]+)").find(cookie)?.groupValues?.get(1).orEmpty()
 
-    /** Downloads into [dir]. Returns the number of files saved. */
-    fun download(rawUrl: String, dir: File): Int {
-        val url = resolveShareLink(rawUrl)
-        val path = URL(url).path.trim('/').split('/').filter { it.isNotEmpty() }
-        if (path.isEmpty()) throw InstagramException("That Instagram link isn't a post or story")
+    // ---- Single links ----
 
-        val (owner, tag, items) = when (path[0]) {
-            "stories" -> stories(path)
-            "p", "reel", "reels", "tv" -> post(path.getOrNull(1))
-            else -> {
-                // e.g. instagram.com/username/p/CODE/
-                val i = path.indexOfFirst { it == "p" || it == "reel" || it == "reels" || it == "tv" }
-                if (i >= 0) post(path.getOrNull(i + 1))
-                else throw InstagramException(
-                    "Profiles aren't supported yet. Share a post, reel or story link."
-                )
+    /** A post/reel/carousel by its shortcode. */
+    fun postMedia(code: String): List<IgMedia> {
+        val json = apiGet("https://www.instagram.com/api/v1/media/${shortcodeToId(code)}/info/")
+        val item = json.optJSONArray("items")?.optJSONObject(0)
+            ?: throw IgException("Post not found (deleted, or a private account you don't follow)")
+        val owner = Ig.sanitize(item.optJSONObject("user")?.str("username").orEmpty().ifBlank { "instagram" })
+        return Ig.fromApiItem(item, "${owner}_$code")
+    }
+
+    /** A story or highlight link: stories/<user>/<id?> or stories/highlights/<id>. */
+    fun storyLink(url: String): List<IgMedia> {
+        val path = URL(url).path.trim('/').split('/').filter { it.isNotEmpty() }
+        if (path.getOrNull(1) == "highlights") {
+            val hid = path.getOrNull(2) ?: throw IgException("Couldn't read the highlight id")
+            val items = reelItems("highlight:$hid")
+            val owner = Ig.sanitize(items.firstOrNull()?.optJSONObject("user")?.str("username").orEmpty()
+                .ifBlank { "highlight" })
+            return items.flatMap { Ig.fromApiItem(it, "${owner}_${it.str("pk")}") }
+        }
+        val username = path.getOrNull(1) ?: throw IgException("Couldn't read the username from the link")
+        val storyId = path.getOrNull(2)?.takeIf { it.all(Char::isDigit) }
+        val user = userInfo(username)
+        val all = reelItems(user.str("id"))
+        if (all.isEmpty()) throw IgException("@$username has no active stories (or they're private)")
+        val chosen = if (storyId == null) all else all.filter { it.str("pk") == storyId }
+        if (chosen.isEmpty()) throw IgException("That story has expired or was deleted")
+        return chosen.flatMap { Ig.fromApiItem(it, "${Ig.sanitize(username)}_story_${it.str("pk")}") }
+    }
+
+    // ---- Whole profile ----
+
+    /**
+     * Walks a profile and hands each batch of files to [save] as soon as it is known,
+     * so files are saved progressively and a stopped run keeps what it got.
+     */
+    fun profile(input: String, o: ProfileOptions, status: (String) -> Unit, save: (List<IgMedia>, String) -> Unit) {
+        val user = userInfo(input)
+        val id = user.str("id")
+        val owner = Ig.sanitize(user.str("username").ifBlank { input })
+        val locked = user.optBoolean("is_private") && !user.optBoolean("followed_by_viewer")
+
+        if (o.picture) {
+            status("Reading profile picture…")
+            val hd = try {
+                apiGet("https://www.instagram.com/api/v1/users/$id/info/")
+                    .optJSONObject("user")?.optJSONObject("hd_profile_pic_url_info")?.str("url")
+            } catch (e: IgException) {
+                if (e.rateLimited) throw e else null
+            }
+            val url = hd?.takeIf { it.isNotBlank() } ?: user.str("profile_pic_url_hd")
+            if (url.isNotBlank()) save(listOf(IgMedia(url, "jpg", "${owner}_profile_picture", owner)), "profile picture")
+        }
+
+        if (locked && (o.posts || o.stories || o.highlights)) {
+            throw IgException("@$owner is private and your login doesn't follow them")
+        }
+
+        if (o.stories && !isCancelled()) {
+            status("Reading stories…")
+            Ig.pause(1000L..2500L, isCancelled)
+            val items = reelItems(id)
+            save(items.flatMap { Ig.fromApiItem(it, "${owner}_story_${it.str("pk")}", "$owner/Stories") }, "stories")
+        }
+
+        if (o.highlights && !isCancelled()) {
+            status("Reading highlights…")
+            Ig.pause(1000L..2500L, isCancelled)
+            val tray = apiGet("https://www.instagram.com/api/v1/highlights/$id/highlights_tray/")
+                .optJSONArray("tray").objects()
+            for ((n, h) in tray.withIndex()) {
+                if (isCancelled()) break
+                val title = h.str("title").ifBlank { "Highlight ${n + 1}" }
+                val folder = "$owner/Highlights/${Ig.sanitize(title)}"
+                Ig.pause(1500L..3500L, isCancelled)
+                val items = reelItems(h.str("id"))
+                save(items.flatMap { Ig.fromApiItem(it, "${owner}_${it.str("pk")}", folder) },
+                    "highlight ${n + 1}/${tray.size} “$title”")
             }
         }
 
-        val media = items.flatMap { mediaOf(it) }
-        if (media.isEmpty()) throw InstagramException("No photos or videos found in that link")
-
-        media.forEachIndexed { i, m ->
-            if (isCancelled()) return i
-            val n = i + 1
-            progress("Downloading $n/${media.size}…", i * 100 / media.size)
-            val name = sanitize("${owner}_${tag}_$n") + "." + m.ext
-            fetchFile(m.url, File(dir, name))
+        if (o.posts && !isCancelled()) {
+            var maxId: String? = null
+            var count = 0
+            do {
+                status("Reading posts… ($count so far)")
+                Ig.pause(1500L..3500L, isCancelled)
+                val page = apiGet(
+                    "https://www.instagram.com/api/v1/feed/user/$id/?count=12" +
+                        (maxId?.let { "&max_id=" + URLEncoder.encode(it, "UTF-8") } ?: "")
+                )
+                val items = page.optJSONArray("items").objects().take(o.limit - count)
+                count += items.size
+                save(items.flatMap { Ig.fromApiItem(it, "${owner}_${it.str("code").ifBlank { it.str("pk") }}", "$owner/Posts") },
+                    "posts ($count)")
+                maxId = page.str("next_max_id").ifBlank { null }
+            } while (page.optBoolean("more_available") && maxId != null && count < o.limit && !isCancelled())
         }
-        return media.size
     }
 
-    // ---- Posts, carousels, reels ----
+    // ---- API ----
 
-    private fun post(shortcode: String?): Triple<String, String, List<JSONObject>> {
-        if (shortcode.isNullOrBlank()) throw InstagramException("Couldn't read the post code from the link")
-        val id = shortcodeToId(shortcode)
-        val json = apiGet("https://www.instagram.com/api/v1/media/$id/info/")
-        val item = json.optJSONArray("items")?.optJSONObject(0)
-            ?: throw InstagramException("Post not found (deleted, or a private account you don't follow)")
-        val owner = item.optJSONObject("user")?.optString("username").orEmpty().ifBlank { "instagram" }
-        return Triple(owner, shortcode, listOf(item))
-    }
-
-    // ---- Stories and highlights ----
-
-    private fun stories(path: List<String>): Triple<String, String, List<JSONObject>> {
-        // stories/highlights/<id>   or   stories/<username>/<storyId?>
-        if (path.getOrNull(1) == "highlights") {
-            val hid = path.getOrNull(2) ?: throw InstagramException("Couldn't read the highlight id")
-            val items = reelItems("highlight:$hid")
-            val owner = items.firstOrNull()?.optJSONObject("user")?.optString("username").orEmpty()
-                .ifBlank { "highlight" }
-            return Triple(owner, "highlight_$hid", items)
-        }
-
-        val username = path.getOrNull(1) ?: throw InstagramException("Couldn't read the username from the link")
-        val storyId = path.getOrNull(2)?.takeIf { it.all(Char::isDigit) }
-
-        val profile = apiGet(
+    private fun userInfo(username: String): JSONObject {
+        val json = apiGet(
             "https://www.instagram.com/api/v1/users/web_profile_info/?username=" +
                 URLEncoder.encode(username, "UTF-8")
         )
-        val userId = profile.optJSONObject("data")?.optJSONObject("user")?.optString("id")
-            ?.takeIf { it.isNotBlank() }
-            ?: throw InstagramException("User @$username not found")
-
-        val all = reelItems(userId)
-        if (all.isEmpty()) throw InstagramException("@$username has no active stories (or they're private)")
-
-        if (storyId != null) {
-            val one = all.filter { it.optString("pk") == storyId || it.optString("id").startsWith(storyId) }
-            if (one.isEmpty()) throw InstagramException("That story has expired or was deleted")
-            return Triple(username, "story_$storyId", one)
-        }
-        return Triple(username, "stories", all)
+        return json.optJSONObject("data")?.optJSONObject("user")?.takeIf { it.str("id").isNotBlank() }
+            ?: throw IgException("User @$username not found")
     }
 
     private fun reelItems(reelId: String): List<JSONObject> {
         val json = apiGet(
-            "https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=" +
-                URLEncoder.encode(reelId, "UTF-8")
+            "https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=" + URLEncoder.encode(reelId, "UTF-8")
         )
         val reel: JSONObject? = json.optJSONArray("reels_media")?.optJSONObject(0)
             ?: json.optJSONObject("reels")?.let { r ->
                 r.keys().asSequence().firstOrNull()?.let { r.optJSONObject(it) }
             }
-        return reel?.optJSONArray("items").toObjects()
+        return reel?.optJSONArray("items").objects()
     }
-
-    // ---- Media extraction ----
-
-    private fun mediaOf(item: JSONObject): List<Media> {
-        val carousel = item.optJSONArray("carousel_media")
-        if (carousel != null && carousel.length() > 0) {
-            return carousel.toObjects().flatMap { mediaOf(it) }
-        }
-        val video = item.optJSONArray("video_versions")?.optJSONObject(0)?.optString("url")
-        if (!video.isNullOrBlank()) return listOf(Media(video, "mp4"))
-
-        val image = item.optJSONObject("image_versions2")
-            ?.optJSONArray("candidates")?.optJSONObject(0)?.optString("url")
-        if (!image.isNullOrBlank()) return listOf(Media(image, "jpg"))
-        return emptyList()
-    }
-
-    // ---- Networking ----
 
     private fun apiGet(url: String): JSONObject {
-        if (isCancelled()) throw InstagramException("Cancelled")
+        if (isCancelled()) throw IgException("Cancelled")
         val c = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 20_000
             readTimeout = 30_000
             setRequestProperty("User-Agent", InstagramAuth.USER_AGENT)
             setRequestProperty("Cookie", cookie)
-            setRequestProperty("X-IG-App-ID", "936619743392459")
+            setRequestProperty("X-IG-App-ID", Ig.APP_ID)
             setRequestProperty("X-ASBD-ID", "129477")
             setRequestProperty("X-CSRFToken", csrf)
             setRequestProperty("X-Requested-With", "XMLHttpRequest")
@@ -152,59 +169,22 @@ class InstagramDownloader(
             val body = (if (code in 200..299) c.inputStream else c.errorStream)
                 ?.bufferedReader()?.use { it.readText() }.orEmpty()
             when {
-                code == 401 || code == 403 || body.contains("login_required") ->
-                    throw InstagramException("Instagram session expired. Tap “Instagram login” and log in again.")
                 code == 429 || body.contains("Please wait a few minutes") ->
-                    throw InstagramException("Instagram is limiting requests. Wait 15–30 minutes and try again.")
-                code == 404 -> throw InstagramException("Not found (deleted, expired, or private)")
-                code !in 200..299 -> throw InstagramException("Instagram error $code")
+                    throw IgException("Instagram is limiting requests", rateLimited = true)
+                code == 401 || code == 403 || body.contains("login_required") ->
+                    throw IgException("Instagram session expired. Log in again in the Profile tab.")
+                code == 404 -> throw IgException("Not found (deleted, expired, or private)")
+                code !in 200..299 -> throw IgException("Instagram error $code")
             }
             return try {
                 JSONObject(body)
             } catch (e: Exception) {
-                throw InstagramException("Instagram sent an unexpected reply. Try logging in again.")
+                throw IgException("Instagram sent an unexpected reply. Try logging in again.")
             }
         } finally {
             c.disconnect()
         }
     }
-
-    private fun fetchFile(url: String, out: File) {
-        val c = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 20_000
-            readTimeout = 60_000
-            setRequestProperty("User-Agent", InstagramAuth.USER_AGENT)
-            setRequestProperty("Referer", "https://www.instagram.com/")
-        }
-        try {
-            if (c.responseCode !in 200..299) throw InstagramException("Couldn't download a file (${c.responseCode})")
-            c.inputStream.use { input -> out.outputStream().use { input.copyTo(it) } }
-        } finally {
-            c.disconnect()
-        }
-    }
-
-    /** instagram.com/share/... links redirect to the real post/reel/story URL. */
-    private fun resolveShareLink(url: String): String {
-        if (!url.contains("/share/")) return url
-        val c = (URL(url).openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = true
-            connectTimeout = 20_000
-            readTimeout = 20_000
-            setRequestProperty("User-Agent", InstagramAuth.USER_AGENT)
-            setRequestProperty("Cookie", cookie)
-        }
-        return try {
-            c.inputStream.close()
-            c.url.toString()
-        } catch (e: Exception) {
-            url
-        } finally {
-            c.disconnect()
-        }
-    }
-
-    // ---- Helpers ----
 
     private fun shortcodeToId(code: String): String {
         val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -212,16 +192,9 @@ class InstagramDownloader(
         val sixtyFour = BigInteger.valueOf(64)
         for (ch in code.take(11)) {
             val i = alphabet.indexOf(ch)
-            if (i < 0) throw InstagramException("Invalid post code in link")
+            if (i < 0) throw IgException("Invalid post code in link")
             n = n.multiply(sixtyFour).add(BigInteger.valueOf(i.toLong()))
         }
         return n.toString()
-    }
-
-    private fun sanitize(s: String) = s.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80)
-
-    private fun JSONArray?.toObjects(): List<JSONObject> {
-        if (this == null) return emptyList()
-        return (0 until length()).mapNotNull { optJSONObject(it) }
     }
 }

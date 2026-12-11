@@ -2,23 +2,34 @@
 
 An Android video downloader built with Kotlin and [yt-dlp](https://github.com/yt-dlp/yt-dlp). Share a link from any app, or tap the floating button, and the video is saved to your phone.
 
-<!-- Add screenshots: upload images to a `screenshots/` folder and they will show here -->
-<p>
-  <img src="screenshots/home.jpg" width="250" alt="Home screen" />
-  <img src="screenshots/share.jpg" width="250" alt="Share menu" />
-</p>
+## Three tabs
 
-## Features
+**Download (no login).** Paste a link, share one to VideoDL, or tap the floating ⬇ button.
+- Public Instagram posts, reels and multi-photo carousels: every photo and video, no login
+- Facebook public videos and reels, YouTube, TikTok, X and other sites supported by yt-dlp
+- Quality choice: best MP4, up to 720p, or MP3 audio only
 
-- **Share-menu integration:** tap Share → VideoDL in any app or browser
-- **Floating button:** copy a link anywhere, tap the ⬇ bubble, and the download starts
-- **Quality choice:** best-quality MP4, up to 720p, or MP3 audio only
-- **Instagram:** stories, highlights, reels and posts. A multi-photo post downloads every photo and video in one go (needs a login inside the app)
-- **Download history:** tap a saved file to play it
-- **Cancel** running downloads
-- **Progress notification** while downloading in the background
-- **Self-updating engine:** yt-dlp updates itself on app start, so sites keep working
-- Files are saved to `Downloads/VideoDL`
+**Profile (Instagram login).** Enter a username and pick what to save:
+- Posts and reels (latest 12 / 50 / 200 / all)
+- Current stories
+- Story highlights, one folder each
+- Full-size profile picture
+
+Files go to `Downloads/VideoDL/<username>/Posts`, `Stories` and `Highlights`. Requests are spaced out, the run stops if Instagram starts limiting, and re-running skips files you already have.
+
+**History.** Tap a saved file to open it.
+
+Other features:
+- Downloads run one at a time in a queue, with a progress notification
+- **Cancel all** stops the current download and clears the queue
+- yt-dlp updates itself on first use, so sites keep working
+
+## Limits
+
+- Instagram limits no-login requests. If a post fails, wait a few minutes. Stories and private accounts need the login.
+- Use a spare Instagram account for the Profile tab. Instagram can restrict accounts that download a lot.
+- Instagram Instants (view-once photos) are not supported.
+- Facebook profiles, photo posts and private videos are not supported.
 
 ## Tech stack
 

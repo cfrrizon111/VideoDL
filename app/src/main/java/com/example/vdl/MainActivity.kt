@@ -16,6 +16,7 @@ import android.text.format.Formatter
 import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ListView
 import android.widget.ProgressBar
@@ -23,6 +24,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.tabs.TabLayout
 
 class MainActivity : AppCompatActivity() {
 
@@ -39,12 +41,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var status: TextView
     private lateinit var historyList: ListView
     private lateinit var emptyHistory: TextView
+    private lateinit var tabs: TabLayout
+    private lateinit var panels: List<View>
+    private lateinit var usernameInput: EditText
+    private lateinit var limitSpinner: Spinner
     private val history = mutableListOf<HistoryItem>()
 
     private val modes = listOf(
         "Video – best quality (MP4)" to DownloadService.MODE_VIDEO,
         "Video – up to 720p (smaller)" to DownloadService.MODE_720,
         "Audio only (MP3)" to DownloadService.MODE_AUDIO
+    )
+
+    private val limits = listOf(
+        "Latest 12 posts" to 12,
+        "Latest 50 posts" to 50,
+        "Latest 200 posts" to 200,
+        "All posts (slow)" to Int.MAX_VALUE
     )
 
     private var pendingPaste = false
@@ -59,6 +72,27 @@ class MainActivity : AppCompatActivity() {
         status = findViewById(R.id.status)
         historyList = findViewById(R.id.historyList)
         emptyHistory = findViewById(R.id.emptyHistory)
+        usernameInput = findViewById(R.id.usernameInput)
+        limitSpinner = findViewById(R.id.limitSpinner)
+
+        tabs = findViewById(R.id.tabs)
+        panels = listOf(
+            findViewById(R.id.panelQuick),
+            findViewById(R.id.panelProfile),
+            findViewById(R.id.panelHistory)
+        )
+        listOf("Download", "Profile", "History").forEach { tabs.addTab(tabs.newTab().setText(it)) }
+        tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+            override fun onTabSelected(tab: TabLayout.Tab) = showPanel(tab.position)
+            override fun onTabUnselected(tab: TabLayout.Tab) {}
+            override fun onTabReselected(tab: TabLayout.Tab) {}
+        })
+
+        limitSpinner.adapter = ArrayAdapter(
+            this, android.R.layout.simple_spinner_dropdown_item, limits.map { it.first }
+        )
+        findViewById<CheckBox>(R.id.cbPosts).setOnCheckedChangeListener { _, on -> limitSpinner.isEnabled = on }
+        findViewById<Button>(R.id.profileBtn).setOnClickListener { startProfileDownload() }
 
         modeSpinner.adapter = ArrayAdapter(
             this, android.R.layout.simple_spinner_dropdown_item, modes.map { it.first }
@@ -84,11 +118,28 @@ class MainActivity : AppCompatActivity() {
 
         historyList.setOnItemClickListener { _, _, pos, _ -> openItem(history[pos]) }
 
+        if (savedInstanceState != null) selectTab(savedInstanceState.getInt("tab", 0))
+
         if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
 
         handleIntent(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt("tab", tabs.selectedTabPosition)
+    }
+
+    private fun showPanel(index: Int) {
+        panels.forEachIndexed { i, v -> v.visibility = if (i == index) View.VISIBLE else View.GONE }
+        if (index == 2) loadHistory()
+    }
+
+    private fun selectTab(index: Int) {
+        tabs.getTabAt(index)?.select()
+        showPanel(index)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -114,7 +165,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateInstagramButton() {
         findViewById<Button>(R.id.instagramBtn).text =
             if (InstagramAuth.isLoggedIn(this)) "Instagram: connected ✓ (tap to log out)"
-            else "Instagram login (for stories & photos)"
+            else "Instagram login (use a spare account)"
     }
 
     override fun onStop() {
@@ -141,7 +192,7 @@ class MainActivity : AppCompatActivity() {
                 arrayOf("%VideoDL%"),
                 "${MediaStore.Downloads.DATE_ADDED} DESC"
             )?.use { c ->
-                while (c.moveToNext()) {
+                while (c.moveToNext() && history.size < 500) {
                     val id = c.getLong(0)
                     val name = c.getString(1) ?: "file"
                     val mime = c.getString(2) ?: "*/*"
@@ -182,6 +233,7 @@ class MainActivity : AppCompatActivity() {
             if (url == null) {
                 Toast.makeText(this, "No link found in clipboard. Copy a video link first.", Toast.LENGTH_LONG).show()
             } else {
+                selectTab(0)
                 urlInput.setText(url)
                 startDownload(url)
                 moveTaskToBack(true)
@@ -192,6 +244,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleIntent(intent: Intent?) {
         when (intent?.action) {
             Intent.ACTION_SEND -> {
+                selectTab(0)
                 val shared = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
                 val url = URL_REGEX.find(shared)?.value
                 if (url != null) {
@@ -211,12 +264,55 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Enter a valid link (http/https)", Toast.LENGTH_SHORT).show()
             return
         }
+        // A profile link belongs in the Profile tab.
+        if (InstagramAuth.isInstagramUrl(url) && Ig.shortcode(url) == null &&
+            !Ig.isStoryUrl(url) && !url.contains("/share/")
+        ) {
+            Ig.username(url)?.let {
+                usernameInput.setText(it)
+                selectTab(1)
+                Toast.makeText(this, "That's a profile. Choose what to save, then tap Download profile.", Toast.LENGTH_LONG).show()
+                return
+            }
+        }
         val mode = modes[modeSpinner.selectedItemPosition].second
         status.text = "Queued…"
         progress.progress = 0
         val i = Intent(this, DownloadService::class.java)
+            .putExtra(DownloadService.EXTRA_KIND, DownloadService.KIND_LINK)
             .putExtra(DownloadService.EXTRA_URL, url)
             .putExtra(DownloadService.EXTRA_MODE, mode)
+        startForegroundService(i)
+    }
+
+    private fun startProfileDownload() {
+        if (!InstagramAuth.isLoggedIn(this)) {
+            Toast.makeText(this, "Log in to Instagram first (button above)", Toast.LENGTH_LONG).show()
+            return
+        }
+        val user = Ig.username(usernameInput.text.toString())
+        if (user == null) {
+            Toast.makeText(this, "Enter a username like natgeo, @natgeo or a profile link", Toast.LENGTH_LONG).show()
+            return
+        }
+        val posts = findViewById<CheckBox>(R.id.cbPosts).isChecked
+        val stories = findViewById<CheckBox>(R.id.cbStories).isChecked
+        val highlights = findViewById<CheckBox>(R.id.cbHighlights).isChecked
+        val picture = findViewById<CheckBox>(R.id.cbPicture).isChecked
+        if (!posts && !stories && !highlights && !picture) {
+            Toast.makeText(this, "Tick at least one thing to download", Toast.LENGTH_SHORT).show()
+            return
+        }
+        status.text = "Queued @$user…"
+        progress.progress = 0
+        val i = Intent(this, DownloadService::class.java)
+            .putExtra(DownloadService.EXTRA_KIND, DownloadService.KIND_PROFILE)
+            .putExtra(DownloadService.EXTRA_USER, user)
+            .putExtra(DownloadService.EXTRA_POSTS, posts)
+            .putExtra(DownloadService.EXTRA_STORIES, stories)
+            .putExtra(DownloadService.EXTRA_HIGHLIGHTS, highlights)
+            .putExtra(DownloadService.EXTRA_PICTURE, picture)
+            .putExtra(DownloadService.EXTRA_LIMIT, limits[limitSpinner.selectedItemPosition].second)
         startForegroundService(i)
     }
 
