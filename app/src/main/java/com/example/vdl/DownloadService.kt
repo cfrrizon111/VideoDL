@@ -303,7 +303,8 @@ class DownloadService : Service() {
         } catch (e: IgException) {
             if (!cancelled()) {
                 stopReason = if (e.rateLimited)
-                    "Instagram is limiting this account's requests (while working on @$user), so I stopped to protect it. Try again in 30–60 minutes"
+                    "Instagram is limiting this account's requests (while working on @$user), so I stopped to protect it. " +
+                        "Try again in 1–2 hours. [Instagram replied: ${e.message}]"
                 else e.message
             }
         } finally {

@@ -80,10 +80,12 @@ class InstagramDownloader(
      * so files are saved progressively and a stopped run keeps what it got.
      */
     fun profile(input: String, o: ProfileOptions, status: (String) -> Unit, save: (List<IgMedia>, String) -> Unit) {
-        val user = userInfo(input)
+        status("Looking up @$input…")
+        val user = findUser(input)
         val id = user.str("id")
         val owner = Ig.sanitize(user.str("username").ifBlank { input })
-        val locked = user.optBoolean("is_private") && !user.optBoolean("followed_by_viewer")
+        val locked = user.optBoolean("is_private") && user.has("followed_by_viewer") &&
+            !user.optBoolean("followed_by_viewer")
 
         if (o.picture) {
             status("Reading profile picture…")
@@ -145,6 +147,32 @@ class InstagramDownloader(
 
     // ---- API ----
 
+    /** Profile lookup, falling back to Instagram search when the profile endpoint is blocked. */
+    private fun findUser(username: String): JSONObject {
+        try {
+            return userInfo(username)
+        } catch (first: IgException) {
+            if (!first.rateLimited) throw first
+            val found = try {
+                apiGet(
+                    "https://www.instagram.com/web/search/topsearch/?context=blended&include_reel=false&query=" +
+                        URLEncoder.encode(username, "UTF-8")
+                ).optJSONArray("users").objects()
+                    .mapNotNull { it.optJSONObject("user") }
+                    .firstOrNull { it.str("username").equals(username, ignoreCase = true) }
+            } catch (e: IgException) {
+                null
+            } ?: throw first
+            val id = found.str("pk").ifBlank { found.str("pk_id") }.ifBlank { found.str("id") }
+            if (id.isBlank()) throw first
+            return JSONObject()
+                .put("id", id)
+                .put("username", found.str("username"))
+                .put("is_private", found.optBoolean("is_private"))
+                .put("profile_pic_url_hd", found.str("profile_pic_url"))
+        }
+    }
+
     private fun userInfo(username: String): JSONObject {
         val json = apiGet(
             "https://www.instagram.com/api/v1/users/web_profile_info/?username=" +
@@ -184,12 +212,18 @@ class InstagramDownloader(
             val body = (if (code in 200..299) c.inputStream else c.errorStream)
                 ?.bufferedReader()?.use { it.readText() }.orEmpty()
             when {
-                code == 429 || body.contains("Please wait a few minutes") ->
-                    throw IgException("Instagram is limiting requests", rateLimited = true)
+                code == 429 || body.contains("Please wait a few minutes") -> throw IgException(
+                    "HTTP $code: " + (runCatching { JSONObject(body).str("message") }.getOrNull()
+                        ?.ifBlank { null } ?: "too many requests"),
+                    rateLimited = true
+                )
                 code == 401 || code == 403 || body.contains("login_required") ->
                     throw IgException("Instagram session expired. Log in again in the Profile tab.")
                 code == 404 -> throw IgException("Not found (deleted, expired, or private)")
-                code !in 200..299 -> throw IgException("Instagram error $code")
+                code !in 200..299 -> throw IgException(
+                    "Instagram error $code" + (runCatching { JSONObject(body).str("message") }.getOrNull()
+                        ?.takeIf { it.isNotBlank() }?.let { ": $it" } ?: "")
+                )
             }
             return try {
                 JSONObject(body)
