@@ -58,6 +58,21 @@ class InstagramDownloader(
         return chosen.flatMap { Ig.fromApiItem(it, "${Ig.sanitize(username)}_story_${it.str("pk")}") }
     }
 
+    /** Username of whoever posted a post/reel/story link. */
+    fun ownerOf(link: String): String {
+        Ig.shortcode(link)?.let { code ->
+            val json = apiGet("https://www.instagram.com/api/v1/media/${shortcodeToId(code)}/info/")
+            return json.optJSONArray("items")?.optJSONObject(0)?.optJSONObject("user")?.str("username")
+                ?.takeIf { it.isNotBlank() }
+                ?: throw IgException("Couldn't find who posted that link")
+        }
+        val path = URL(link).path.trim('/').split('/').filter { it.isNotEmpty() }
+        if (path.getOrNull(0) == "stories" && path.getOrNull(1) != "highlights") {
+            path.getOrNull(1)?.let { return it }
+        }
+        throw IgException("That link isn't a profile, post, reel or story")
+    }
+
     // ---- Whole profile ----
 
     /**

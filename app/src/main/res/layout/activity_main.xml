@@ -112,7 +112,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:hint="Username or profile link"
+                    android:hint="Username, profile link, or any post/reel link"
                     android:inputType="textUri"
                     android:maxLines="1" />
 

@@ -20,9 +20,18 @@ object Ig {
     private val SHORTCODE = Regex("/(?:p|reels?|tv)/([A-Za-z0-9_-]+)")
     private val USERNAME = Regex("^[A-Za-z0-9._]{1,30}$")
 
+    /** First path parts that are Instagram pages, not usernames. */
+    private val RESERVED = setOf(
+        "p", "reel", "reels", "tv", "stories", "explore", "share", "accounts", "direct", "about", "legal"
+    )
+
     fun shortcode(url: String): String? = SHORTCODE.find(url)?.groupValues?.get(1)
 
     fun isStoryUrl(url: String) = url.contains("/stories/")
+
+    /** True for post, reel, story and share links, whose owner the Profile tab can look up. */
+    fun isContentLink(s: String) = s.contains("instagram.com", ignoreCase = true) &&
+        (shortcode(s) != null || isStoryUrl(s) || s.contains("/share/"))
 
     /** Accepts "name", "@name" or an instagram.com/name link. */
     fun username(input: String?): String? {
@@ -30,7 +39,7 @@ object Ig {
         if (s.contains("instagram.com", ignoreCase = true)) {
             s = s.substringAfter("instagram.com/").substringBefore('?').trim('/').substringBefore('/')
         }
-        return s.takeIf { USERNAME.matches(it) }
+        return s.takeIf { USERNAME.matches(it) && it.lowercase() !in RESERVED }
     }
 
     fun sanitize(s: String) = s.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80)

@@ -290,9 +290,10 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Log in to Instagram first (button above)", Toast.LENGTH_LONG).show()
             return
         }
-        val user = Ig.username(usernameInput.text.toString())
-        if (user == null) {
-            Toast.makeText(this, "Enter a username like natgeo, @natgeo or a profile link", Toast.LENGTH_LONG).show()
+        val raw = usernameInput.text.toString().trim()
+        val user = Ig.username(raw)
+        if (user == null && !Ig.isContentLink(raw)) {
+            Toast.makeText(this, "Enter a username like natgeo, @natgeo, or a profile, post or reel link", Toast.LENGTH_LONG).show()
             return
         }
         val posts = findViewById<CheckBox>(R.id.cbPosts).isChecked
@@ -303,11 +304,11 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Tick at least one thing to download", Toast.LENGTH_SHORT).show()
             return
         }
-        status.text = "Queued @$user…"
+        status.text = if (user != null) "Queued @$user…" else "Queued: finding who posted this link…"
         progress.progress = 0
         val i = Intent(this, DownloadService::class.java)
             .putExtra(DownloadService.EXTRA_KIND, DownloadService.KIND_PROFILE)
-            .putExtra(DownloadService.EXTRA_USER, user)
+            .putExtra(DownloadService.EXTRA_USER, user ?: raw)
             .putExtra(DownloadService.EXTRA_POSTS, posts)
             .putExtra(DownloadService.EXTRA_STORIES, stories)
             .putExtra(DownloadService.EXTRA_HIGHLIGHTS, highlights)

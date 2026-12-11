@@ -270,10 +270,7 @@ class DownloadService : Service() {
             report("Log in to Instagram first (Profile tab → Instagram login).", -1)
             return
         }
-        val user = Ig.username(intent.getStringExtra(EXTRA_USER)) ?: run {
-            report("Enter a valid Instagram username or profile link.", -1)
-            return
-        }
+        val raw = intent.getStringExtra(EXTRA_USER).orEmpty().trim()
         val opts = ProfileOptions(
             posts = intent.getBooleanExtra(EXTRA_POSTS, true),
             stories = intent.getBooleanExtra(EXTRA_STORIES, true),
@@ -285,9 +282,20 @@ class DownloadService : Service() {
         val t = Tally()
         val tmp = newTmp()
         var stopReason: String? = null
+        var user = Ig.username(raw) ?: raw
         try {
+            val dl = InstagramDownloader(cookie, cancelled)
+            if (Ig.username(raw) == null) {
+                if (!Ig.isContentLink(raw)) {
+                    report("Enter a valid Instagram username or profile link.", -1)
+                    return
+                }
+                report("Finding who posted this link…", -1)
+                val link = if (raw.contains("/share/")) Ig.resolveRedirect(raw, cookie) else raw
+                user = dl.ownerOf(link)
+            }
             report("Opening @$user…", -1)
-            InstagramDownloader(cookie, cancelled).profile(
+            dl.profile(
                 user, opts,
                 status = { report(it, -1) },
                 save = { media, label -> saveMedia(media, tmp, cancelled, label, t) }
@@ -295,7 +303,7 @@ class DownloadService : Service() {
         } catch (e: IgException) {
             if (!cancelled()) {
                 stopReason = if (e.rateLimited)
-                    "Instagram started limiting requests, so I stopped to protect the account. Try again in 30–60 minutes"
+                    "Instagram is limiting this account's requests (while working on @$user), so I stopped to protect it. Try again in 30–60 minutes"
                 else e.message
             }
         } finally {
